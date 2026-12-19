@@ -200,6 +200,109 @@ function buildProvenanceGraph(unitId: string, edges: ProvenanceEdgeRecord[]): Pr
   return { unitId, nodes, edges };
 }
 
+export const DEFAULT_PAGE_LIMIT = 50;
+export const MAX_PAGE_LIMIT = 100;
+
+export interface PaginationParams {
+  limit?: number;
+  offset?: number;
+  cursor?: string;
+}
+
+export interface PaginatedResult<T> {
+  items: T[];
+  total: number;
+  limit: number;
+  offset: number;
+  hasMore: boolean;
+  nextCursor: string | null;
+}
+
+export interface BatchFilter {
+  recalled?: boolean;
+}
+
+export interface UnitFilter {
+  status?: UnitRecord["status"];
+}
+
+export interface ClaimFilter {
+  outcome?: ClaimRecord["outcome"];
+}
+
+export interface BrandBatchAnalytics {
+  batchId: string;
+  totalUnits: number;
+  activatedUnits: number;
+  recalledUnits: number;
+  flaggedUnits: number;
+  duplicateAttempts: number;
+  suspiciousScanUnits: number;
+  claimsFiled: number;
+}
+
+export function decodeCursorOffset(cursor?: string): number {
+  if (!cursor) return 0;
+  try {
+    const decoded = Buffer.from(cursor, "base64url").toString("utf8");
+    const parsed = Number.parseInt(decoded, 10);
+    return Number.isFinite(parsed) && parsed >= 0 ? parsed : 0;
+  } catch {
+    return 0;
+  }
+}
+
+export function encodeCursorOffset(offset: number): string {
+  return Buffer.from(String(offset), "utf8").toString("base64url");
+}
+
+export function normalizePagination(
+  params?: PaginationParams,
+  maxLimit = MAX_PAGE_LIMIT,
+): { limit: number; offset: number } {
+  const rawLimit = params?.limit;
+  const limit =
+    typeof rawLimit === "number" && Number.isFinite(rawLimit)
+      ? Math.max(1, Math.min(Math.floor(rawLimit), maxLimit))
+      : DEFAULT_PAGE_LIMIT;
+
+  const rawOffset =
+    params?.offset !== undefined ? params.offset : decodeCursorOffset(params?.cursor);
+  const offset =
+    typeof rawOffset === "number" && Number.isFinite(rawOffset)
+      ? Math.max(0, Math.floor(rawOffset))
+      : 0;
+
+  return { limit, offset };
+}
+
+export function buildPaginatedResult<T>(
+  items: T[],
+  total: number,
+  limit: number,
+  offset: number,
+): PaginatedResult<T> {
+  const hasMore = offset + items.length < total;
+  return {
+    items,
+    total,
+    limit,
+    offset,
+    hasMore,
+    nextCursor: hasMore ? encodeCursorOffset(offset + items.length) : null,
+  };
+}
+
+export function paginateArray<T>(
+  allItems: T[],
+  params?: PaginationParams,
+  maxLimit = MAX_PAGE_LIMIT,
+): PaginatedResult<T> {
+  const { limit, offset } = normalizePagination(params, maxLimit);
+  const sliced = allItems.slice(offset, offset + limit);
+  return buildPaginatedResult(sliced, allItems.length, limit, offset);
+}
+
 export interface Repository {
   upsertBrand(brand: BrandRecord): Promise<void>;
   getBrand(address: string): Promise<BrandRecord | null>;
@@ -209,9 +312,21 @@ export interface Repository {
 
   insertBatch(batch: BatchRecord, units: BatchUnitProvisionRecord[]): Promise<void>;
   getBatch(brand: string, batchId: string): Promise<BatchRecord | null>;
-  listBrandBatches(brand: string): Promise<BatchRecord[]>;
-  listAllBatches(): Promise<BatchRecord[]>;
-  getBatchUnits(brand: string, batchId: string): Promise<BatchUnitProvisionRecord[]>;
+  listBrandBatches(
+    brand: string,
+    pagination?: PaginationParams,
+    filter?: BatchFilter,
+  ): Promise<PaginatedResult<BatchRecord>>;
+  listAllBatches(
+    pagination?: PaginationParams,
+    filter?: BatchFilter,
+  ): Promise<PaginatedResult<BatchRecord>>;
+  getBatchUnits(
+    brand: string,
+    batchId: string,
+    pagination?: PaginationParams,
+    maxLimit?: number,
+  ): Promise<PaginatedResult<BatchUnitProvisionRecord>>;
   getBatchUnitBySerialHash(
     brand: string,
     batchId: string,
@@ -222,12 +337,22 @@ export interface Repository {
 
   upsertUnit(unit: UnitRecord): Promise<void>;
   getUnit(unitId: string): Promise<UnitRecord | null>;
-  listOwnerUnits(owner: string): Promise<UnitRecord[]>;
-  listAllUnits(): Promise<UnitRecord[]>;
+  listOwnerUnits(
+    owner: string,
+    pagination?: PaginationParams,
+    filter?: UnitFilter,
+  ): Promise<PaginatedResult<UnitRecord>>;
+  listAllUnits(
+    pagination?: PaginationParams,
+    filter?: UnitFilter,
+  ): Promise<PaginatedResult<UnitRecord>>;
   recordScan(unitId: string, ipHash: string, uaHash: string): Promise<number>;
 
   appendEvent(event: UnitEventRecord): Promise<void>;
-  getUnitEvents(unitId: string): Promise<UnitEventRecord[]>;
+  getUnitEvents(
+    unitId: string,
+    pagination?: PaginationParams,
+  ): Promise<PaginatedResult<UnitEventRecord>>;
 
   setTransferOffer(offer: TransferOfferCache): Promise<void>;
   getTransferOffer(unitId: string): Promise<TransferOfferCache | null>;
@@ -236,7 +361,11 @@ export interface Repository {
   upsertClaim(claim: ClaimRecord): Promise<void>;
   getClaim(unitId: string, claimId: number): Promise<ClaimRecord | null>;
   listUnitClaims(unitId: string): Promise<ClaimRecord[]>;
-  listServiceCenterClaims(serviceCenter: string): Promise<ClaimRecord[]>;
+  listServiceCenterClaims(
+    serviceCenter: string,
+    pagination?: PaginationParams,
+    filter?: ClaimFilter,
+  ): Promise<PaginatedResult<ClaimRecord>>;
 
   saveFileMetadata(file: FileMetadataRecord): Promise<void>;
   getFileMetadata(hash: string): Promise<FileMetadataRecord | null>;
@@ -246,11 +375,8 @@ export interface Repository {
   getPasskeyWalletByAddress(walletAddress: string): Promise<PasskeyWalletRecord | null>;
 
   getProvenanceGraph(unitId: string): Promise<ProvenanceGraph>;
-
-  activateUnitAtomically(input: ActivateUnitInput): Promise<ActivateUnitResult>;
-  redeemTransferOfferAtomically(input: RedeemTransferOfferInput): Promise<RedeemTransferOfferResult>;
-  createClaimAtomically(input: CreateClaimInput): Promise<CreateClaimResult>;
-  resolveClaimAtomically(input: ResolveClaimInput): Promise<ResolveClaimResult>;
+  ping?(): Promise<boolean>;
+  close?(): Promise<void>;
 }
 
 export class InMemoryRepository implements Repository {
@@ -261,6 +387,10 @@ export class InMemoryRepository implements Repository {
   protected readonly units = new Map<string, UnitRecord>();
   protected readonly events = new Map<string, UnitEventRecord>();
   protected readonly offers = new Map<string, TransferOfferCache>();
+
+  async ping(): Promise<boolean> {
+    return true;
+  }
   protected readonly claims = new Map<string, ClaimRecord>();
   protected readonly files = new Map<string, FileMetadataRecord>();
   protected readonly scans = new Map<string, number>();
@@ -310,18 +440,37 @@ export class InMemoryRepository implements Repository {
     return this.batches.get(`${brand}:${batchId}`) ?? null;
   }
 
-  async listBrandBatches(brand: string): Promise<BatchRecord[]> {
-    return [...this.batches.values()].filter((b) => b.brand === brand);
+  async listBrandBatches(
+    brand: string,
+    pagination?: PaginationParams,
+    filter?: BatchFilter,
+  ): Promise<PaginatedResult<BatchRecord>> {
+    const filtered = [...this.batches.values()].filter(
+      (b) => b.brand === brand && (filter?.recalled === undefined || b.recalled === filter.recalled),
+    );
+    return paginateArray(filtered, pagination);
   }
 
-  async listAllBatches(): Promise<BatchRecord[]> {
-    return [...this.batches.values()];
+  async listAllBatches(
+    pagination?: PaginationParams,
+    filter?: BatchFilter,
+  ): Promise<PaginatedResult<BatchRecord>> {
+    const filtered = [...this.batches.values()].filter(
+      (b) => filter?.recalled === undefined || b.recalled === filter.recalled,
+    );
+    return paginateArray(filtered, pagination);
   }
 
-  async getBatchUnits(brand: string, batchId: string): Promise<BatchUnitProvisionRecord[]> {
-    return [...this.batchUnits.values()].filter(
+  async getBatchUnits(
+    brand: string,
+    batchId: string,
+    pagination?: PaginationParams,
+    maxLimit = MAX_PAGE_LIMIT,
+  ): Promise<PaginatedResult<BatchUnitProvisionRecord>> {
+    const filtered = [...this.batchUnits.values()].filter(
       (u) => u.brand === brand && u.batchId === batchId,
     );
+    return paginateArray(filtered, pagination, maxLimit);
   }
 
   async getBatchUnitBySerialHash(
@@ -370,12 +519,25 @@ export class InMemoryRepository implements Repository {
     return { ...u, scanCount: this.scans.get(unitId) ?? u.scanCount };
   }
 
-  async listOwnerUnits(owner: string): Promise<UnitRecord[]> {
-    return [...this.units.values()].filter((u) => u.owner === owner);
+  async listOwnerUnits(
+    owner: string,
+    pagination?: PaginationParams,
+    filter?: UnitFilter,
+  ): Promise<PaginatedResult<UnitRecord>> {
+    const filtered = [...this.units.values()].filter(
+      (u) => u.owner === owner && (filter?.status === undefined || u.status === filter.status),
+    );
+    return paginateArray(filtered, pagination);
   }
 
-  async listAllUnits(): Promise<UnitRecord[]> {
-    return [...this.units.values()];
+  async listAllUnits(
+    pagination?: PaginationParams,
+    filter?: UnitFilter,
+  ): Promise<PaginatedResult<UnitRecord>> {
+    const filtered = [...this.units.values()].filter(
+      (u) => filter?.status === undefined || u.status === filter.status,
+    );
+    return paginateArray(filtered, pagination);
   }
 
   async recordScan(unitId: string, _ipHash: string, _uaHash: string): Promise<number> {
@@ -426,10 +588,17 @@ export class InMemoryRepository implements Repository {
     }
   }
 
-  async getUnitEvents(unitId: string): Promise<UnitEventRecord[]> {
-    return [...this.events.values()]
+  async getUnitEvents(
+    unitId: string,
+    pagination?: PaginationParams,
+  ): Promise<PaginatedResult<UnitEventRecord>> {
+    const sorted = [...this.events.values()]
       .filter((e) => e.unitId === unitId)
-      .sort((a, b) => a.ledger - b.ledger);
+      .sort((a, b) => {
+        const timeDiff = Date.parse(a.createdAt) - Date.parse(b.createdAt);
+        if (timeDiff !== 0) return timeDiff;
+        return a.ledger - b.ledger;
+      });
   }
 
   async setTransferOffer(offer: TransferOfferCache): Promise<void> {
@@ -458,8 +627,17 @@ export class InMemoryRepository implements Repository {
       .sort((a, b) => a.claimId - b.claimId);
   }
 
-  async listServiceCenterClaims(serviceCenter: string): Promise<ClaimRecord[]> {
-    return [...this.claims.values()].filter((c) => c.serviceCenter === serviceCenter);
+  async listServiceCenterClaims(
+    serviceCenter: string,
+    pagination?: PaginationParams,
+    filter?: ClaimFilter,
+  ): Promise<PaginatedResult<ClaimRecord>> {
+    const filtered = [...this.claims.values()].filter(
+      (c) =>
+        c.serviceCenter === serviceCenter &&
+        (filter?.outcome === undefined || c.outcome === filter.outcome),
+    );
+    return paginateArray(filtered, pagination);
   }
 
   async saveFileMetadata(file: FileMetadataRecord): Promise<void> {
@@ -494,208 +672,49 @@ export class InMemoryRepository implements Repository {
     return buildProvenanceGraph(unitId, edges);
   }
 
-  async activateUnitAtomically(input: ActivateUnitInput): Promise<ActivateUnitResult> {
-    const existing = this.units.get(input.unit.unitId);
-    if (existing) {
-      const duplicateAttempts = existing.duplicateAttempts + 1;
-      const updated: UnitRecord = { ...existing, duplicateAttempts };
-      this.units.set(existing.unitId, updated);
-      await this.appendEvent({
-        id: `dup:${existing.unitId}:${duplicateAttempts}`,
-        unitId: existing.unitId,
-        brand: existing.brand,
-        batchId: existing.batchId,
-        type: "duplicate_attempt",
-        data: { caller: input.duplicateCaller },
-        ledger: input.ledger,
-        txHash: sha256Hex(`dup:${existing.unitId}:${duplicateAttempts}`),
-        finalized: true,
-        createdAt: input.createdAt,
-      });
-      return { activated: false, unit: updated, duplicateAttempts };
+  async getBrandAnalytics(brand: string): Promise<BrandBatchAnalytics[]> {
+    const brandBatches = [...this.batches.values()].filter((b) => b.brand === brand);
+    const unitsByBatch = new Map<string, UnitRecord[]>();
+    const unitBatchMap = new Map<string, string>();
+    for (const u of this.units.values()) {
+      if (u.brand !== brand) continue;
+      unitBatchMap.set(u.unitId, u.batchId);
+      const list = unitsByBatch.get(u.batchId);
+      if (list) list.push(u);
+      else unitsByBatch.set(u.batchId, [u]);
     }
 
-    const created: UnitRecord = {
-      ...input.unit,
-      scanCount: this.scans.get(input.unit.unitId) ?? input.unit.scanCount,
-    };
-    this.units.set(created.unitId, created);
-    await this.appendEvent({
-      id: `act:${created.unitId}`,
-      unitId: created.unitId,
-      brand: created.brand,
-      batchId: created.batchId,
-      type: "unit_activated",
-      data: { owner: created.owner, warranty_expiry: created.warrantyExpiry },
-      ledger: input.ledger,
-      txHash: input.txHash,
-      finalized: true,
-      createdAt: input.createdAt,
+    const claimsByBatch = new Map<string, number>();
+    for (const c of this.claims.values()) {
+      const batchId = unitBatchMap.get(c.unitId);
+      if (batchId) {
+        claimsByBatch.set(batchId, (claimsByBatch.get(batchId) ?? 0) + 1);
+      }
+    }
+
+    return brandBatches.map((b) => {
+      const batchUnits = unitsByBatch.get(b.batchId) ?? [];
+      let recalledUnits = 0;
+      let flaggedUnits = 0;
+      let duplicateAttempts = 0;
+      let suspiciousScanUnits = 0;
+      for (const u of batchUnits) {
+        if (u.status === "Recalled") recalledUnits++;
+        if (u.status === "Flagged") flaggedUnits++;
+        duplicateAttempts += u.duplicateAttempts;
+        if ((this.scans.get(u.unitId) ?? u.scanCount) > 50) suspiciousScanUnits++;
+      }
+      return {
+        batchId: b.batchId,
+        totalUnits: b.unitCount,
+        activatedUnits: batchUnits.length,
+        recalledUnits,
+        flaggedUnits,
+        duplicateAttempts,
+        suspiciousScanUnits,
+        claimsFiled: claimsByBatch.get(b.batchId) ?? 0,
+      };
     });
-    return { activated: true, unit: { ...created } };
-  }
-
-  async redeemTransferOfferAtomically(
-    input: RedeemTransferOfferInput,
-  ): Promise<RedeemTransferOfferResult> {
-    const unit = this.units.get(input.unitId);
-    if (!unit) {
-      return { ok: false, status: 404, error: "UnitNotFound" };
-    }
-    const batch = this.batches.get(`${unit.brand}:${unit.batchId}`);
-    if (batch?.recalled || unit.status === "Recalled") {
-      return { ok: false, status: 409, error: "BatchRecalled" };
-    }
-    if (unit.status !== "Active") {
-      return { ok: false, status: 409, error: `Unit${unit.status}` };
-    }
-    const offer = this.offers.get(unit.unitId);
-    if (!offer) {
-      return { ok: false, status: 404, error: "TransferOfferNotFound" };
-    }
-    if (input.nowSec > offer.expiresAt) {
-      return { ok: false, status: 410, error: "TransferOfferExpired" };
-    }
-    if (input.codeHash !== offer.codeHash) {
-      return { ok: false, status: 400, error: "InvalidTransferCode" };
-    }
-
-    const previousOwner = unit.owner;
-    this.offers.delete(unit.unitId);
-    this.units.set(unit.unitId, { ...unit, owner: input.newOwner });
-    await this.appendEvent({
-      id: `xfer:${unit.unitId}:${input.ledger}`,
-      unitId: unit.unitId,
-      brand: unit.brand,
-      batchId: unit.batchId,
-      type: "unit_transferred",
-      data: { from: previousOwner, to: input.newOwner },
-      ledger: input.ledger,
-      txHash: input.txHash,
-      finalized: true,
-      createdAt: input.createdAt,
-    });
-
-    return {
-      ok: true,
-      unitId: unit.unitId,
-      from: previousOwner,
-      to: input.newOwner,
-      warrantyExpiry: unit.warrantyExpiry,
-    };
-  }
-
-  async createClaimAtomically(input: CreateClaimInput): Promise<CreateClaimResult> {
-    const unit = this.units.get(input.unitId);
-    if (!unit) {
-      return { ok: false, status: 404, error: "UnitNotFound" };
-    }
-    if (unit.owner !== input.caller) {
-      return { ok: false, status: 403, error: "NotAuthorized" };
-    }
-    const batch = this.batches.get(`${unit.brand}:${unit.batchId}`);
-    if (batch?.recalled || unit.status === "Recalled") {
-      return { ok: false, status: 409, error: "BatchRecalled" };
-    }
-    if (unit.status !== "Active") {
-      return { ok: false, status: 409, error: `Unit${unit.status}` };
-    }
-    if (!this.serviceCenters.has(`${unit.brand}:${input.serviceCenter}`)) {
-      return { ok: false, status: 403, error: "ServiceCenterNotAuthorized" };
-    }
-    if (input.nowSec > unit.warrantyExpiry) {
-      return { ok: false, status: 409, error: "WarrantyExpired" };
-    }
-    if (unit.claimsUsed >= 5) {
-      return { ok: false, status: 409, error: "ClaimLimitReached" };
-    }
-
-    const claimId = unit.claimsUsed + 1;
-    this.units.set(unit.unitId, { ...unit, claimsUsed: claimId });
-    this.claims.set(`${unit.unitId}:${claimId}`, {
-      unitId: unit.unitId,
-      claimId,
-      serviceCenter: input.serviceCenter,
-      outcome: "Pending",
-      reportHash: "0".repeat(64),
-      filedAt: input.nowSec,
-      resolvedAt: null,
-    });
-    await this.appendEvent({
-      id: `claim:${unit.unitId}:${claimId}`,
-      unitId: unit.unitId,
-      brand: unit.brand,
-      batchId: unit.batchId,
-      type: "claim_filed",
-      data: { claim_id: claimId, service_center: input.serviceCenter },
-      ledger: input.ledger,
-      txHash: input.txHash,
-      finalized: true,
-      createdAt: input.createdAt,
-    });
-
-    return {
-      ok: true,
-      unitId: unit.unitId,
-      claimId,
-      outcome: "Pending",
-    };
-  }
-
-  async resolveClaimAtomically(input: ResolveClaimInput): Promise<ResolveClaimResult> {
-    const unit = this.units.get(input.unitId);
-    if (!unit) {
-      return { ok: false, status: 404, error: "UnitNotFound" };
-    }
-    const key = `${unit.unitId}:${input.claimId}`;
-    const claim = this.claims.get(key);
-    if (!claim) {
-      return { ok: false, status: 404, error: "ClaimNotFound" };
-    }
-    if (claim.outcome !== "Pending") {
-      return { ok: false, status: 409, error: "ClaimAlreadyResolved" };
-    }
-    if (claim.serviceCenter !== input.caller) {
-      return { ok: false, status: 403, error: "ServiceCenterNotAuthorized" };
-    }
-    if (!this.serviceCenters.has(`${unit.brand}:${input.caller}`)) {
-      return { ok: false, status: 403, error: "ServiceCenterNotAuthorized" };
-    }
-
-    this.claims.set(key, {
-      ...claim,
-      outcome: input.outcome,
-      reportHash: input.reportHash,
-      resolvedAt: input.resolvedAt,
-    });
-    if (input.outcome === "Replaced") {
-      this.units.set(unit.unitId, { ...unit, status: "Retired" });
-    }
-    await this.appendEvent({
-      id: `resolve:${unit.unitId}:${input.claimId}`,
-      unitId: unit.unitId,
-      brand: unit.brand,
-      batchId: unit.batchId,
-      type: "claim_resolved",
-      data: {
-        claim_id: input.claimId,
-        outcome: input.outcome,
-        report_hash: input.reportHash,
-      },
-      ledger: input.ledger,
-      txHash: input.txHash,
-      finalized: true,
-      createdAt: input.createdAt,
-    });
-
-    return {
-      ok: true,
-      unitId: unit.unitId,
-      claimId: input.claimId,
-      outcome: input.outcome,
-      reportHash: input.reportHash,
-      resolvedAt: input.resolvedAt,
-    };
   }
 }
 
@@ -895,12 +914,25 @@ export class PostgresRepository implements Repository {
         : databaseUrlOrPool;
   }
 
+  getPool(): pg.Pool {
+    return this.pool;
+  }
+
   async ensureSchema(): Promise<MigrationResult> {
     return runDatabaseMigrations(this.pool);
   }
 
   async close(): Promise<void> {
     await this.pool.end();
+  }
+
+  async ping(): Promise<boolean> {
+    try {
+      await this.pool.query("SELECT 1");
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   async upsertBrand(brand: BrandRecord): Promise<void> {
@@ -974,20 +1006,33 @@ export class PostgresRepository implements Repository {
           batch.createdAt,
         ],
       );
-      for (const u of units) {
+      const chunkSize = 1000;
+      for (let i = 0; i < units.length; i += chunkSize) {
+        const chunk = units.slice(i, i + chunkSize);
+        const unitIds: string[] = [];
+        const brands: string[] = [];
+        const batchIds: string[] = [];
+        const serials: string[] = [];
+        const serialHashes: string[] = [];
+        const secretHashes: string[] = [];
+        const encryptedSecrets: (string | null)[] = [];
+        const proofs: string[] = [];
+
+        for (const u of chunk) {
+          unitIds.push(u.unitId);
+          brands.push(u.brand);
+          batchIds.push(u.batchId);
+          serials.push(u.serial);
+          serialHashes.push(u.serialHash);
+          secretHashes.push(u.secretHash);
+          encryptedSecrets.push(u.encryptedSecret);
+          proofs.push(JSON.stringify(u.proof));
+        }
+
         await client.query(
           `INSERT INTO batch_units (unit_id, brand, batch_id, serial, serial_hash, secret_hash, encrypted_secret, proof)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb)`,
-          [
-            u.unitId,
-            u.brand,
-            u.batchId,
-            u.serial,
-            u.serialHash,
-            u.secretHash,
-            u.encryptedSecret,
-            JSON.stringify(u.proof),
-          ],
+           SELECT * FROM unnest($1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[], $7::text[], $8::jsonb[])`,
+          [unitIds, brands, batchIds, serials, serialHashes, secretHashes, encryptedSecrets, proofs],
         );
       }
       await client.query("COMMIT");
@@ -1019,45 +1064,99 @@ export class PostgresRepository implements Repository {
     };
   }
 
-  async listBrandBatches(brand: string): Promise<BatchRecord[]> {
-    const res = await this.pool.query(
-      `SELECT * FROM batches WHERE brand = $1 ORDER BY created_at DESC`,
-      [brand],
+  async listBrandBatches(
+    brand: string,
+    pagination?: PaginationParams,
+    filter?: BatchFilter,
+  ): Promise<PaginatedResult<BatchRecord>> {
+    const { limit, offset } = normalizePagination(pagination);
+    const conditions = ["brand = $1"];
+    const params: unknown[] = [brand];
+    if (filter?.recalled !== undefined) {
+      params.push(filter.recalled);
+      conditions.push(`recalled = $${params.length}`);
+    }
+    const whereClause = `WHERE ${conditions.join(" AND ")}`;
+
+    const countRes = await this.pool.query(
+      `SELECT COUNT(*)::bigint AS total FROM batches ${whereClause}`,
+      params,
     );
-    return res.rows.map((row) => ({
-      brand: String(row.brand),
-      batchId: String(row.batch_id),
-      merkleRoot: String(row.merkle_root),
-      warrantyMonths: Number(row.warranty_months),
-      productMetaHash: String(row.product_meta_hash),
-      unitCount: Number(row.unit_count),
-      recalled: Boolean(row.recalled),
-      recallReasonHash: row.recall_reason_hash ? String(row.recall_reason_hash) : null,
-      createdAt: new Date(String(row.created_at)).toISOString(),
-    }));
-  }
+    const total = Number(countRes.rows[0]?.total ?? 0);
 
-  async listAllBatches(): Promise<BatchRecord[]> {
-    const res = await this.pool.query(`SELECT * FROM batches ORDER BY created_at DESC`);
-    return res.rows.map((row) => ({
-      brand: String(row.brand),
-      batchId: String(row.batch_id),
-      merkleRoot: String(row.merkle_root),
-      warrantyMonths: Number(row.warranty_months),
-      productMetaHash: String(row.product_meta_hash),
-      unitCount: Number(row.unit_count),
-      recalled: Boolean(row.recalled),
-      recallReasonHash: row.recall_reason_hash ? String(row.recall_reason_hash) : null,
-      createdAt: new Date(String(row.created_at)).toISOString(),
-    }));
-  }
-
-  async getBatchUnits(brand: string, batchId: string): Promise<BatchUnitProvisionRecord[]> {
     const res = await this.pool.query(
-      `SELECT * FROM batch_units WHERE brand = $1 AND batch_id = $2 ORDER BY created_at ASC`,
+      `SELECT * FROM batches ${whereClause} ORDER BY created_at DESC LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
+      [...params, limit, offset],
+    );
+    const items = res.rows.map((row) => ({
+      brand: String(row.brand),
+      batchId: String(row.batch_id),
+      merkleRoot: String(row.merkle_root),
+      warrantyMonths: Number(row.warranty_months),
+      productMetaHash: String(row.product_meta_hash),
+      unitCount: Number(row.unit_count),
+      recalled: Boolean(row.recalled),
+      recallReasonHash: row.recall_reason_hash ? String(row.recall_reason_hash) : null,
+      createdAt: new Date(String(row.created_at)).toISOString(),
+    }));
+    return buildPaginatedResult(items, total, limit, offset);
+  }
+
+  async listAllBatches(
+    pagination?: PaginationParams,
+    filter?: BatchFilter,
+  ): Promise<PaginatedResult<BatchRecord>> {
+    const { limit, offset } = normalizePagination(pagination);
+    const conditions: string[] = [];
+    const params: unknown[] = [];
+    if (filter?.recalled !== undefined) {
+      params.push(filter.recalled);
+      conditions.push(`recalled = $${params.length}`);
+    }
+    const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
+
+    const countRes = await this.pool.query(
+      `SELECT COUNT(*)::bigint AS total FROM batches ${whereClause}`,
+      params,
+    );
+    const total = Number(countRes.rows[0]?.total ?? 0);
+
+    const res = await this.pool.query(
+      `SELECT * FROM batches ${whereClause} ORDER BY created_at DESC LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
+      [...params, limit, offset],
+    );
+    const items = res.rows.map((row) => ({
+      brand: String(row.brand),
+      batchId: String(row.batch_id),
+      merkleRoot: String(row.merkle_root),
+      warrantyMonths: Number(row.warranty_months),
+      productMetaHash: String(row.product_meta_hash),
+      unitCount: Number(row.unit_count),
+      recalled: Boolean(row.recalled),
+      recallReasonHash: row.recall_reason_hash ? String(row.recall_reason_hash) : null,
+      createdAt: new Date(String(row.created_at)).toISOString(),
+    }));
+    return buildPaginatedResult(items, total, limit, offset);
+  }
+
+  async getBatchUnits(
+    brand: string,
+    batchId: string,
+    pagination?: PaginationParams,
+    maxLimit = MAX_PAGE_LIMIT,
+  ): Promise<PaginatedResult<BatchUnitProvisionRecord>> {
+    const { limit, offset } = normalizePagination(pagination, maxLimit);
+    const countRes = await this.pool.query(
+      `SELECT COUNT(*)::bigint AS total FROM batch_units WHERE brand = $1 AND batch_id = $2`,
       [brand, batchId],
     );
-    return res.rows.map((row) => ({
+    const total = Number(countRes.rows[0]?.total ?? 0);
+
+    const res = await this.pool.query(
+      `SELECT * FROM batch_units WHERE brand = $1 AND batch_id = $2 ORDER BY created_at ASC LIMIT $3 OFFSET $4`,
+      [brand, batchId, limit, offset],
+    );
+    const items = res.rows.map((row) => ({
       unitId: String(row.unit_id),
       brand: String(row.brand),
       batchId: String(row.batch_id),
@@ -1068,6 +1167,7 @@ export class PostgresRepository implements Repository {
       proof: row.proof as string[],
       exportedAt: row.exported_at ? new Date(String(row.exported_at)).toISOString() : null,
     }));
+    return buildPaginatedResult(items, total, limit, offset);
   }
 
   async getBatchUnitBySerialHash(
@@ -1165,12 +1265,31 @@ export class PostgresRepository implements Repository {
     };
   }
 
-  async listOwnerUnits(owner: string): Promise<UnitRecord[]> {
-    const res = await this.pool.query(
-      `SELECT * FROM units WHERE owner = $1 ORDER BY activated_at DESC`,
-      [owner],
+  async listOwnerUnits(
+    owner: string,
+    pagination?: PaginationParams,
+    filter?: UnitFilter,
+  ): Promise<PaginatedResult<UnitRecord>> {
+    const { limit, offset } = normalizePagination(pagination);
+    const conditions = ["owner = $1"];
+    const params: unknown[] = [owner];
+    if (filter?.status !== undefined) {
+      params.push(filter.status);
+      conditions.push(`status = $${params.length}`);
+    }
+    const whereClause = `WHERE ${conditions.join(" AND ")}`;
+
+    const countRes = await this.pool.query(
+      `SELECT COUNT(*)::bigint AS total FROM units ${whereClause}`,
+      params,
     );
-    return res.rows.map((row) => ({
+    const total = Number(countRes.rows[0]?.total ?? 0);
+
+    const res = await this.pool.query(
+      `SELECT * FROM units ${whereClause} ORDER BY activated_at DESC LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
+      [...params, limit, offset],
+    );
+    const items = res.rows.map((row) => ({
       unitId: String(row.unit_id),
       brand: String(row.brand),
       batchId: String(row.batch_id),
@@ -1182,11 +1301,33 @@ export class PostgresRepository implements Repository {
       duplicateAttempts: Number(row.duplicate_attempts),
       scanCount: Number(row.scan_count),
     }));
+    return buildPaginatedResult(items, total, limit, offset);
   }
 
-  async listAllUnits(): Promise<UnitRecord[]> {
-    const res = await this.pool.query(`SELECT * FROM units ORDER BY activated_at DESC`);
-    return res.rows.map((row) => ({
+  async listAllUnits(
+    pagination?: PaginationParams,
+    filter?: UnitFilter,
+  ): Promise<PaginatedResult<UnitRecord>> {
+    const { limit, offset } = normalizePagination(pagination);
+    const conditions: string[] = [];
+    const params: unknown[] = [];
+    if (filter?.status !== undefined) {
+      params.push(filter.status);
+      conditions.push(`status = $${params.length}`);
+    }
+    const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
+
+    const countRes = await this.pool.query(
+      `SELECT COUNT(*)::bigint AS total FROM units ${whereClause}`,
+      params,
+    );
+    const total = Number(countRes.rows[0]?.total ?? 0);
+
+    const res = await this.pool.query(
+      `SELECT * FROM units ${whereClause} ORDER BY activated_at DESC LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
+      [...params, limit, offset],
+    );
+    const items = res.rows.map((row) => ({
       unitId: String(row.unit_id),
       brand: String(row.brand),
       batchId: String(row.batch_id),
@@ -1198,6 +1339,7 @@ export class PostgresRepository implements Repository {
       duplicateAttempts: Number(row.duplicate_attempts),
       scanCount: Number(row.scan_count),
     }));
+    return buildPaginatedResult(items, total, limit, offset);
   }
 
   async recordScan(unitId: string, ipHash: string, uaHash: string): Promise<number> {
@@ -1326,10 +1468,16 @@ export class PostgresRepository implements Repository {
 
   async getUnitEvents(unitId: string): Promise<UnitEventRecord[]> {
     const res = await this.pool.query(
-      `SELECT * FROM unit_events WHERE unit_id = $1 ORDER BY ledger ASC, created_at ASC`,
+      `SELECT * FROM unit_events WHERE unit_id = $1 ORDER BY created_at ASC, ledger ASC`,
       [unitId],
     );
-    return res.rows.map((row) => ({
+    const total = Number(countRes.rows[0]?.total ?? 0);
+
+    const res = await this.pool.query(
+      `SELECT * FROM unit_events WHERE unit_id = $1 ORDER BY ledger ASC, created_at ASC LIMIT $2 OFFSET $3`,
+      [unitId, limit, offset],
+    );
+    const items = res.rows.map((row) => ({
       id: String(row.id),
       unitId: row.unit_id ? String(row.unit_id) : null,
       brand: row.brand ? String(row.brand) : null,
@@ -1341,6 +1489,7 @@ export class PostgresRepository implements Repository {
       finalized: Boolean(row.finalized),
       createdAt: new Date(String(row.created_at)).toISOString(),
     }));
+    return buildPaginatedResult(items, total, limit, offset);
   }
 
   async setTransferOffer(offer: TransferOfferCache): Promise<void> {
@@ -1423,12 +1572,31 @@ export class PostgresRepository implements Repository {
     }));
   }
 
-  async listServiceCenterClaims(serviceCenter: string): Promise<ClaimRecord[]> {
-    const res = await this.pool.query(
-      `SELECT * FROM claims WHERE service_center = $1 ORDER BY filed_at DESC`,
-      [serviceCenter],
+  async listServiceCenterClaims(
+    serviceCenter: string,
+    pagination?: PaginationParams,
+    filter?: ClaimFilter,
+  ): Promise<PaginatedResult<ClaimRecord>> {
+    const { limit, offset } = normalizePagination(pagination);
+    const conditions = ["service_center = $1"];
+    const params: unknown[] = [serviceCenter];
+    if (filter?.outcome !== undefined) {
+      params.push(filter.outcome);
+      conditions.push(`outcome = $${params.length}`);
+    }
+    const whereClause = `WHERE ${conditions.join(" AND ")}`;
+
+    const countRes = await this.pool.query(
+      `SELECT COUNT(*)::bigint AS total FROM claims ${whereClause}`,
+      params,
     );
-    return res.rows.map((row) => ({
+    const total = Number(countRes.rows[0]?.total ?? 0);
+
+    const res = await this.pool.query(
+      `SELECT * FROM claims ${whereClause} ORDER BY filed_at DESC LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
+      [...params, limit, offset],
+    );
+    const items = res.rows.map((row) => ({
       unitId: String(row.unit_id),
       claimId: Number(row.claim_id),
       serviceCenter: String(row.service_center),
@@ -1437,6 +1605,7 @@ export class PostgresRepository implements Repository {
       filedAt: Number(row.filed_at),
       resolvedAt: row.resolved_at !== null ? Number(row.resolved_at) : null,
     }));
+    return buildPaginatedResult(items, total, limit, offset);
   }
 
   async saveFileMetadata(file: FileMetadataRecord): Promise<void> {
@@ -1539,365 +1708,34 @@ export class PostgresRepository implements Repository {
     return buildProvenanceGraph(unitId, edges);
   }
 
-  async activateUnitAtomically(input: ActivateUnitInput): Promise<ActivateUnitResult> {
-    const client = await this.pool.connect();
-    try {
-      await client.query("BEGIN");
-      const existingRes = await client.query(
-        `SELECT * FROM units WHERE unit_id = $1 FOR UPDATE`,
-        [input.unit.unitId],
-      );
-      const existingRow = existingRes.rows[0];
-      if (existingRow) {
-        const updatedRes = await client.query(
-          `UPDATE units
-           SET duplicate_attempts = duplicate_attempts + 1, updated_at = NOW()
-           WHERE unit_id = $1
-           RETURNING *`,
-          [input.unit.unitId],
-        );
-        const row = updatedRes.rows[0];
-        const duplicateAttempts = Number(row.duplicate_attempts);
-        const updatedUnit: UnitRecord = {
-          unitId: String(row.unit_id),
-          brand: String(row.brand),
-          batchId: String(row.batch_id),
-          owner: String(row.owner),
-          status: String(row.status) as UnitRecord["status"],
-          activatedAt: Number(row.activated_at),
-          warrantyExpiry: Number(row.warranty_expiry),
-          claimsUsed: Number(row.claims_used),
-          duplicateAttempts,
-          scanCount: Number(row.scan_count),
-        };
-        await this.insertEventWithSideEffects(client, {
-          id: `dup:${updatedUnit.unitId}:${duplicateAttempts}`,
-          unitId: updatedUnit.unitId,
-          brand: updatedUnit.brand,
-          batchId: updatedUnit.batchId,
-          type: "duplicate_attempt",
-          data: { caller: input.duplicateCaller },
-          ledger: input.ledger,
-          txHash: sha256Hex(`dup:${updatedUnit.unitId}:${duplicateAttempts}`),
-          finalized: true,
-          createdAt: input.createdAt,
-        });
-        await client.query("COMMIT");
-        return { activated: false, unit: updatedUnit, duplicateAttempts };
-      }
-
-      await client.query(
-        `INSERT INTO units (unit_id, brand, batch_id, owner, status, activated_at, warranty_expiry, claims_used, duplicate_attempts, scan_count, updated_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NOW())`,
-        [
-          input.unit.unitId,
-          input.unit.brand,
-          input.unit.batchId,
-          input.unit.owner,
-          input.unit.status,
-          input.unit.activatedAt,
-          input.unit.warrantyExpiry,
-          input.unit.claimsUsed,
-          input.unit.duplicateAttempts,
-          input.unit.scanCount,
-        ],
-      );
-      await this.insertEventWithSideEffects(client, {
-        id: `act:${input.unit.unitId}`,
-        unitId: input.unit.unitId,
-        brand: input.unit.brand,
-        batchId: input.unit.batchId,
-        type: "unit_activated",
-        data: { owner: input.unit.owner, warranty_expiry: input.unit.warrantyExpiry },
-        ledger: input.ledger,
-        txHash: input.txHash,
-        finalized: true,
-        createdAt: input.createdAt,
-      });
-      await client.query("COMMIT");
-      return { activated: true, unit: { ...input.unit } };
-    } catch (err) {
-      await client.query("ROLLBACK");
-      throw err;
-    } finally {
-      client.release();
-    }
-  }
-
-  async redeemTransferOfferAtomically(
-    input: RedeemTransferOfferInput,
-  ): Promise<RedeemTransferOfferResult> {
-    const client = await this.pool.connect();
-    try {
-      await client.query("BEGIN");
-      const unitRes = await client.query(
-        `SELECT * FROM units WHERE unit_id = $1 FOR UPDATE`,
-        [input.unitId],
-      );
-      const unitRow = unitRes.rows[0];
-      if (!unitRow) {
-        await client.query("ROLLBACK");
-        return { ok: false, status: 404, error: "UnitNotFound" };
-      }
-
-      const brand = String(unitRow.brand);
-      const batchId = String(unitRow.batch_id);
-      const unitStatus = String(unitRow.status) as UnitRecord["status"];
-      const previousOwner = String(unitRow.owner);
-      const warrantyExpiry = Number(unitRow.warranty_expiry);
-
-      const batchRes = await client.query(
-        `SELECT recalled FROM batches WHERE brand = $1 AND batch_id = $2`,
-        [brand, batchId],
-      );
-      if (Boolean(batchRes.rows[0]?.recalled) || unitStatus === "Recalled") {
-        await client.query("ROLLBACK");
-        return { ok: false, status: 409, error: "BatchRecalled" };
-      }
-      if (unitStatus !== "Active") {
-        await client.query("ROLLBACK");
-        return { ok: false, status: 409, error: `Unit${unitStatus}` };
-      }
-
-      const offerRes = await client.query(
-        `SELECT unit_id, code_hash, expires_at FROM transfer_offers WHERE unit_id = $1 FOR UPDATE`,
-        [input.unitId],
-      );
-      const offerRow = offerRes.rows[0];
-      if (!offerRow) {
-        await client.query("ROLLBACK");
-        return { ok: false, status: 404, error: "TransferOfferNotFound" };
-      }
-      if (input.nowSec > Number(offerRow.expires_at)) {
-        await client.query("ROLLBACK");
-        return { ok: false, status: 410, error: "TransferOfferExpired" };
-      }
-      if (input.codeHash !== String(offerRow.code_hash)) {
-        await client.query("ROLLBACK");
-        return { ok: false, status: 400, error: "InvalidTransferCode" };
-      }
-
-      const delRes = await client.query(
-        `DELETE FROM transfer_offers WHERE unit_id = $1 RETURNING unit_id`,
-        [input.unitId],
-      );
-      if (delRes.rowCount === 0) {
-        await client.query("ROLLBACK");
-        return { ok: false, status: 404, error: "TransferOfferNotFound" };
-      }
-
-      await client.query(
-        `UPDATE units SET owner = $2, updated_at = NOW() WHERE unit_id = $1`,
-        [input.unitId, input.newOwner],
-      );
-      await this.insertEventWithSideEffects(client, {
-        id: `xfer:${input.unitId}:${input.ledger}`,
-        unitId: input.unitId,
-        brand,
-        batchId,
-        type: "unit_transferred",
-        data: { from: previousOwner, to: input.newOwner },
-        ledger: input.ledger,
-        txHash: input.txHash,
-        finalized: true,
-        createdAt: input.createdAt,
-      });
-
-      await client.query("COMMIT");
-      return {
-        ok: true,
-        unitId: input.unitId,
-        from: previousOwner,
-        to: input.newOwner,
-        warrantyExpiry,
-      };
-    } catch (err) {
-      await client.query("ROLLBACK");
-      throw err;
-    } finally {
-      client.release();
-    }
-  }
-
-  async createClaimAtomically(input: CreateClaimInput): Promise<CreateClaimResult> {
-    const client = await this.pool.connect();
-    try {
-      await client.query("BEGIN");
-      const unitRes = await client.query(
-        `SELECT * FROM units WHERE unit_id = $1 FOR UPDATE`,
-        [input.unitId],
-      );
-      const unitRow = unitRes.rows[0];
-      if (!unitRow) {
-        await client.query("ROLLBACK");
-        return { ok: false, status: 404, error: "UnitNotFound" };
-      }
-
-      const brand = String(unitRow.brand);
-      const batchId = String(unitRow.batch_id);
-      const owner = String(unitRow.owner);
-      const unitStatus = String(unitRow.status) as UnitRecord["status"];
-      const warrantyExpiry = Number(unitRow.warranty_expiry);
-      const claimsUsed = Number(unitRow.claims_used);
-
-      if (owner !== input.caller) {
-        await client.query("ROLLBACK");
-        return { ok: false, status: 403, error: "NotAuthorized" };
-      }
-      const batchRes = await client.query(
-        `SELECT recalled FROM batches WHERE brand = $1 AND batch_id = $2`,
-        [brand, batchId],
-      );
-      if (Boolean(batchRes.rows[0]?.recalled) || unitStatus === "Recalled") {
-        await client.query("ROLLBACK");
-        return { ok: false, status: 409, error: "BatchRecalled" };
-      }
-      if (unitStatus !== "Active") {
-        await client.query("ROLLBACK");
-        return { ok: false, status: 409, error: `Unit${unitStatus}` };
-      }
-
-      const scRes = await client.query(
-        `SELECT authorized FROM service_centers WHERE brand = $1 AND service_center = $2`,
-        [brand, input.serviceCenter],
-      );
-      if (!Boolean(scRes.rows[0]?.authorized)) {
-        await client.query("ROLLBACK");
-        return { ok: false, status: 403, error: "ServiceCenterNotAuthorized" };
-      }
-      if (input.nowSec > warrantyExpiry) {
-        await client.query("ROLLBACK");
-        return { ok: false, status: 409, error: "WarrantyExpired" };
-      }
-      if (claimsUsed >= 5) {
-        await client.query("ROLLBACK");
-        return { ok: false, status: 409, error: "ClaimLimitReached" };
-      }
-
-      const claimId = claimsUsed + 1;
-      await client.query(
-        `UPDATE units SET claims_used = $2, updated_at = NOW() WHERE unit_id = $1`,
-        [input.unitId, claimId],
-      );
-      await client.query(
-        `INSERT INTO claims (unit_id, claim_id, service_center, outcome, report_hash, filed_at, resolved_at)
-         VALUES ($1, $2, $3, 'Pending', $4, $5, NULL)`,
-        [input.unitId, claimId, input.serviceCenter, "0".repeat(64), input.nowSec],
-      );
-      await this.insertEventWithSideEffects(client, {
-        id: `claim:${input.unitId}:${claimId}`,
-        unitId: input.unitId,
-        brand,
-        batchId,
-        type: "claim_filed",
-        data: { claim_id: claimId, service_center: input.serviceCenter },
-        ledger: input.ledger,
-        txHash: input.txHash,
-        finalized: true,
-        createdAt: input.createdAt,
-      });
-
-      await client.query("COMMIT");
-      return {
-        ok: true,
-        unitId: input.unitId,
-        claimId,
-        outcome: "Pending",
-      };
-    } catch (err) {
-      await client.query("ROLLBACK");
-      throw err;
-    } finally {
-      client.release();
-    }
-  }
-
-  async resolveClaimAtomically(input: ResolveClaimInput): Promise<ResolveClaimResult> {
-    const client = await this.pool.connect();
-    try {
-      await client.query("BEGIN");
-      const unitRes = await client.query(
-        `SELECT * FROM units WHERE unit_id = $1 FOR UPDATE`,
-        [input.unitId],
-      );
-      const unitRow = unitRes.rows[0];
-      if (!unitRow) {
-        await client.query("ROLLBACK");
-        return { ok: false, status: 404, error: "UnitNotFound" };
-      }
-      const brand = String(unitRow.brand);
-      const batchId = String(unitRow.batch_id);
-
-      const claimRes = await client.query(
-        `SELECT * FROM claims WHERE unit_id = $1 AND claim_id = $2 FOR UPDATE`,
-        [input.unitId, input.claimId],
-      );
-      const claimRow = claimRes.rows[0];
-      if (!claimRow) {
-        await client.query("ROLLBACK");
-        return { ok: false, status: 404, error: "ClaimNotFound" };
-      }
-      if (String(claimRow.outcome) !== "Pending") {
-        await client.query("ROLLBACK");
-        return { ok: false, status: 409, error: "ClaimAlreadyResolved" };
-      }
-      if (String(claimRow.service_center) !== input.caller) {
-        await client.query("ROLLBACK");
-        return { ok: false, status: 403, error: "ServiceCenterNotAuthorized" };
-      }
-
-      const scRes = await client.query(
-        `SELECT authorized FROM service_centers WHERE brand = $1 AND service_center = $2`,
-        [brand, input.caller],
-      );
-      if (!Boolean(scRes.rows[0]?.authorized)) {
-        await client.query("ROLLBACK");
-        return { ok: false, status: 403, error: "ServiceCenterNotAuthorized" };
-      }
-
-      await client.query(
-        `UPDATE claims
-         SET outcome = $3, report_hash = $4, resolved_at = $5
-         WHERE unit_id = $1 AND claim_id = $2`,
-        [input.unitId, input.claimId, input.outcome, input.reportHash, input.resolvedAt],
-      );
-      if (input.outcome === "Replaced") {
-        await client.query(
-          `UPDATE units SET status = 'Retired', updated_at = NOW() WHERE unit_id = $1`,
-          [input.unitId],
-        );
-      }
-      await this.insertEventWithSideEffects(client, {
-        id: `resolve:${input.unitId}:${input.claimId}`,
-        unitId: input.unitId,
-        brand,
-        batchId,
-        type: "claim_resolved",
-        data: {
-          claim_id: input.claimId,
-          outcome: input.outcome,
-          report_hash: input.reportHash,
-        },
-        ledger: input.ledger,
-        txHash: input.txHash,
-        finalized: true,
-        createdAt: input.createdAt,
-      });
-
-      await client.query("COMMIT");
-      return {
-        ok: true,
-        unitId: input.unitId,
-        claimId: input.claimId,
-        outcome: input.outcome,
-        reportHash: input.reportHash,
-        resolvedAt: input.resolvedAt,
-      };
-    } catch (err) {
-      await client.query("ROLLBACK");
-      throw err;
-    } finally {
-      client.release();
-    }
+  async getBrandAnalytics(brand: string): Promise<BrandBatchAnalytics[]> {
+    const res = await this.pool.query(
+      `SELECT
+         b.batch_id,
+         b.unit_count::bigint AS total_units,
+         COUNT(DISTINCT u.unit_id)::bigint AS activated_units,
+         COUNT(DISTINCT u.unit_id) FILTER (WHERE u.status = 'Recalled')::bigint AS recalled_units,
+         COUNT(DISTINCT u.unit_id) FILTER (WHERE u.status = 'Flagged')::bigint AS flagged_units,
+         COALESCE(SUM(u.duplicate_attempts), 0)::bigint AS duplicate_attempts,
+         COUNT(DISTINCT u.unit_id) FILTER (WHERE u.scan_count > 50)::bigint AS suspicious_scan_units,
+         COUNT(c.claim_id)::bigint AS claims_filed
+       FROM batches b
+       LEFT JOIN units u ON u.brand = b.brand AND u.batch_id = b.batch_id
+       LEFT JOIN claims c ON c.unit_id = u.unit_id
+       WHERE b.brand = $1
+       GROUP BY b.batch_id, b.unit_count, b.created_at
+       ORDER BY b.created_at DESC`,
+      [brand],
+    );
+    return res.rows.map((row) => ({
+      batchId: String(row.batch_id),
+      totalUnits: Number(row.total_units),
+      activatedUnits: Number(row.activated_units),
+      recalledUnits: Number(row.recalled_units),
+      flaggedUnits: Number(row.flagged_units),
+      duplicateAttempts: Number(row.duplicate_attempts),
+      suspiciousScanUnits: Number(row.suspicious_scan_units),
+      claimsFiled: Number(row.claims_filed),
+    }));
   }
 }
