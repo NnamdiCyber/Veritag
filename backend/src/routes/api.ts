@@ -12,12 +12,16 @@ import {
 import { Hono, type Context } from "hono";
 import { z } from "zod";
 import type { BackendConfig } from "../config.js";
-import type { Repository, UnitRecord } from "../db/repository.js";
+import type { Repository } from "../db/repository.js";
 import {
   AuthService,
   type PasskeyAssertionInput,
   SlidingWindowRateLimiter,
 } from "../services/auth.js";
+import {
+  type BatchJobQueue,
+  buildCommitBatchContractCall,
+} from "../services/batch-queue.js";
 import { buildProductionBatch } from "../services/merkle.js";
 import { formatPrintableExport, toCsvExport } from "../services/qr.js";
 import type { RelayerService } from "../services/relayer.js";
@@ -40,6 +44,7 @@ export interface ApiDependencies {
   relayer: RelayerService;
   sorobanTx: SorobanTransactionService;
   ttlWorker: TtlMaintenanceWorker;
+  batchQueue: BatchJobQueue;
   tomlFetch?: typeof fetch;
 }
 
@@ -618,11 +623,40 @@ export function createV1Router(deps: ApiDependencies): Hono<{ Variables: AppVari
     }
 
     try {
+      const unitCount = parsed.data.serials?.length ?? parsed.data.count ?? 0;
+      if (unitCount === 0) {
+        return c.json({ error: "Batch must contain at least one unit" }, 400);
+      }
+
       const sponsored = await sponsorOptionalClientTx(
         parsed.data.signedTxXdr,
         caller,
         getCallerIp(c),
       );
+
+      const isAsync = c.req.query("async") === "true" || unitCount > 1000;
+      if (isAsync) {
+        const job = await deps.batchQueue.enqueue({
+          brand: caller,
+          batchCode: parsed.data.batchCode,
+          warrantyMonths: parsed.data.warrantyMonths,
+          productMeta: parsed.data.productMeta,
+          count: parsed.data.count,
+          serials: parsed.data.serials,
+          encryptionKeySecret: deps.config.batchEncryptionKey,
+          registryContractId: deps.config.registryContractId,
+          ...(sponsored ? { sponsoredTxHash: sponsored.sponsoredTxHash } : {}),
+        });
+        return c.json(
+          {
+            jobId: job.jobId,
+            status: job.status,
+            statusUrl: `/v1/brands/batches/jobs/${job.jobId}`,
+          },
+          202,
+        );
+      }
+
       const built = buildProductionBatch({
         brand: caller,
         batchCode: parsed.data.batchCode,
@@ -638,21 +672,10 @@ export function createV1Router(deps: ApiDependencies): Hono<{ Variables: AppVari
         {
           batch: built.batch,
           ...(sponsored ? { sponsoredTxHash: sponsored.sponsoredTxHash } : {}),
-          contractCall: {
-            contractId: deps.config.registryContractId,
-            method: "commit_batch",
-            args: {
-              brand: caller,
-              batch_id: built.batch.batchId,
-              merkle_root: built.batch.merkleRoot,
-              warranty_months: built.batch.warrantyMonths,
-              product_meta_hash: built.batch.productMetaHash,
-              unit_count: built.batch.unitCount,
-              expires_at: null,
-              metadata_cid: null,
-              warranty_transfer_policy: "Full",
-            },
-          },
+          contractCall: buildCommitBatchContractCall(
+            deps.config.registryContractId,
+            built.batch,
+          ),
         },
         201,
       );
@@ -661,6 +684,27 @@ export function createV1Router(deps: ApiDependencies): Hono<{ Variables: AppVari
       const status = message === "BatchExists" ? 409 : 400;
       return c.json({ error: message }, status);
     }
+  });
+
+  router.get("/brands/batches/jobs/:jobId", requireAuth, async (c) => {
+    const caller = c.get("callerAccount");
+    const jobId = c.req.param("jobId") ?? "";
+    const job = await deps.batchQueue.getJob(jobId);
+    if (!job) {
+      return c.json({ error: "BatchJobNotFound" }, 404);
+    }
+    if (job.brand !== caller) {
+      return c.json({ error: "Forbidden" }, 403);
+    }
+    return c.json({
+      jobId: job.jobId,
+      status: job.status,
+      progress: job.progress,
+      ...(job.result ? { result: job.result } : {}),
+      ...(job.error ? { error: job.error } : {}),
+      createdAt: job.createdAt,
+      updatedAt: job.updatedAt,
+    });
   });
 
   router.get("/brands/batches/:id/export", requireAuth, async (c) => {
@@ -832,35 +876,6 @@ export function createV1Router(deps: ApiDependencies): Hono<{ Variables: AppVari
       return c.json({ error: "InvalidProof" }, 400);
     }
 
-    const existingUnit = await deps.repo.getUnit(unitIdHex);
-    if (existingUnit) {
-      const updatedDuplicates = existingUnit.duplicateAttempts + 1;
-      await deps.repo.upsertUnit({
-        ...existingUnit,
-        duplicateAttempts: updatedDuplicates,
-      });
-      await deps.repo.appendEvent({
-        id: `dup:${unitIdHex}:${updatedDuplicates}`,
-        unitId: unitIdHex,
-        brand,
-        batchId,
-        type: "duplicate_attempt",
-        data: { caller: firstOwner },
-        ledger: Date.now(),
-        txHash: sha256(`dup:${unitIdHex}:${updatedDuplicates}`).toString("hex"),
-        finalized: true,
-        createdAt: new Date().toISOString(),
-      });
-      return c.json(
-        {
-          error: "UnitAlreadyActivated",
-          unitId: unitIdHex,
-          duplicateAttempts: updatedDuplicates,
-        },
-        409,
-      );
-    }
-
     const sponsored = await sponsorOptionalClientTx(
       parsed.data.signedTxXdr,
       firstOwner,
@@ -869,32 +884,37 @@ export function createV1Router(deps: ApiDependencies): Hono<{ Variables: AppVari
 
     const nowSec = Math.floor(Date.now() / 1000);
     const warrantyExpiry = nowSec + batch.warrantyMonths * SECONDS_PER_MONTH;
+    const nowIso = new Date().toISOString();
 
-    const created: UnitRecord = {
-      unitId: unitIdHex,
-      brand,
-      batchId,
-      owner: firstOwner,
-      status: "Active",
-      activatedAt: nowSec,
-      warrantyExpiry,
-      claimsUsed: 0,
-      duplicateAttempts: 0,
-      scanCount: 0,
-    };
-    await deps.repo.upsertUnit(created);
-    await deps.repo.appendEvent({
-      id: `act:${unitIdHex}`,
-      unitId: unitIdHex,
-      brand,
-      batchId,
-      type: "unit_activated",
-      data: { owner: firstOwner, warranty_expiry: warrantyExpiry },
-      ledger: Date.now(),
+    const result = await deps.repo.activateUnitAtomically({
+      unit: {
+        unitId: unitIdHex,
+        brand,
+        batchId,
+        owner: firstOwner,
+        status: "Active",
+        activatedAt: nowSec,
+        warrantyExpiry,
+        claimsUsed: 0,
+        duplicateAttempts: 0,
+        scanCount: 0,
+      },
       txHash: sponsored?.sponsoredTxHash ?? sha256(`act:${unitIdHex}`).toString("hex"),
-      finalized: true,
-      createdAt: new Date().toISOString(),
+      ledger: Date.now(),
+      createdAt: nowIso,
+      duplicateCaller: firstOwner,
     });
+
+    if (!result.activated) {
+      return c.json(
+        {
+          error: "UnitAlreadyActivated",
+          unitId: unitIdHex,
+          duplicateAttempts: result.duplicateAttempts,
+        },
+        409,
+      );
+    }
 
     return c.json(
       {
@@ -994,58 +1014,34 @@ export function createV1Router(deps: ApiDependencies): Hono<{ Variables: AppVari
       return c.json({ error: "Invalid redeem payload", details: parsed.error.flatten() }, 400);
     }
 
-    const unit = await deps.repo.getUnit(parsed.data.unitId);
-    if (!unit) {
-      return c.json({ error: "UnitNotFound" }, 404);
-    }
-    const batch = await deps.repo.getBatch(unit.brand, unit.batchId);
-    if (batch?.recalled || unit.status === "Recalled") {
-      return c.json({ error: "BatchRecalled" }, 409);
-    }
-    if (unit.status !== "Active") {
-      return c.json({ error: `Unit${unit.status}` }, 409);
-    }
-
-    const offer = await deps.repo.getTransferOffer(unit.unitId);
-    if (!offer) {
-      return c.json({ error: "TransferOfferNotFound" }, 404);
-    }
-    if (Math.floor(Date.now() / 1000) > offer.expiresAt) {
-      return c.json({ error: "TransferOfferExpired" }, 410);
-    }
-    if (sha256(parsed.data.code).toString("hex") !== offer.codeHash) {
-      return c.json({ error: "InvalidTransferCode" }, 400);
-    }
-
     const sponsored = await sponsorOptionalClientTx(
       parsed.data.signedTxXdr,
       caller,
       getCallerIp(c),
     );
 
-    const previousOwner = unit.owner;
-    await deps.repo.deleteTransferOffer(unit.unitId);
-    await deps.repo.upsertUnit({ ...unit, owner: caller });
-    await deps.repo.appendEvent({
-      id: `xfer:${unit.unitId}:${Date.now()}`,
-      unitId: unit.unitId,
-      brand: unit.brand,
-      batchId: unit.batchId,
-      type: "unit_transferred",
-      data: { from: previousOwner, to: caller },
-      ledger: Date.now(),
+    const nowMs = Date.now();
+    const result = await deps.repo.redeemTransferOfferAtomically({
+      unitId: parsed.data.unitId,
+      newOwner: caller,
+      codeHash: sha256(parsed.data.code).toString("hex"),
+      nowSec: Math.floor(nowMs / 1000),
       txHash:
         sponsored?.sponsoredTxHash ??
-        sha256(`xfer:${unit.unitId}:${caller}:${Date.now()}`).toString("hex"),
-      finalized: true,
-      createdAt: new Date().toISOString(),
+        sha256(`xfer:${parsed.data.unitId}:${caller}:${nowMs}`).toString("hex"),
+      ledger: nowMs,
+      createdAt: new Date(nowMs).toISOString(),
     });
 
+    if (!result.ok) {
+      return c.json({ error: result.error }, result.status);
+    }
+
     return c.json({
-      unitId: unit.unitId,
-      from: previousOwner,
-      to: caller,
-      warrantyExpiry: unit.warrantyExpiry,
+      unitId: result.unitId,
+      from: result.from,
+      to: result.to,
+      warrantyExpiry: result.warrantyExpiry,
       ...(sponsored ? { sponsoredTxHash: sponsored.sponsoredTxHash } : {}),
     });
   });
@@ -1075,71 +1071,34 @@ export function createV1Router(deps: ApiDependencies): Hono<{ Variables: AppVari
       return c.json({ error: "Invalid claim payload", details: parsed.error.flatten() }, 400);
     }
 
-    const unit = await deps.repo.getUnit(parsed.data.unitId);
-    if (!unit) {
-      return c.json({ error: "UnitNotFound" }, 404);
-    }
-    if (unit.owner !== caller) {
-      return c.json({ error: "NotAuthorized" }, 403);
-    }
-    const batch = await deps.repo.getBatch(unit.brand, unit.batchId);
-    if (batch?.recalled || unit.status === "Recalled") {
-      return c.json({ error: "BatchRecalled" }, 409);
-    }
-    if (unit.status !== "Active") {
-      return c.json({ error: `Unit${unit.status}` }, 409);
-    }
-
-    const authorizedSc = await deps.repo.isServiceCenter(unit.brand, parsed.data.serviceCenter);
-    if (!authorizedSc) {
-      return c.json({ error: "ServiceCenterNotAuthorized" }, 403);
-    }
-
-    const nowSec = Math.floor(Date.now() / 1000);
-    if (nowSec > unit.warrantyExpiry) {
-      return c.json({ error: "WarrantyExpired" }, 409);
-    }
-    if (unit.claimsUsed >= 5) {
-      return c.json({ error: "ClaimLimitReached" }, 409);
-    }
-
     const sponsored = await sponsorOptionalClientTx(
       parsed.data.signedTxXdr,
       caller,
       getCallerIp(c),
     );
 
-    const claimId = unit.claimsUsed + 1;
-    await deps.repo.upsertUnit({ ...unit, claimsUsed: claimId });
-    await deps.repo.upsertClaim({
-      unitId: unit.unitId,
-      claimId,
+    const nowMs = Date.now();
+    const result = await deps.repo.createClaimAtomically({
+      unitId: parsed.data.unitId,
+      caller,
       serviceCenter: parsed.data.serviceCenter,
-      outcome: "Pending",
-      reportHash: "0".repeat(64),
-      filedAt: nowSec,
-      resolvedAt: null,
-    });
-    await deps.repo.appendEvent({
-      id: `claim:${unit.unitId}:${claimId}`,
-      unitId: unit.unitId,
-      brand: unit.brand,
-      batchId: unit.batchId,
-      type: "claim_filed",
-      data: { claim_id: claimId, service_center: parsed.data.serviceCenter },
-      ledger: Date.now(),
+      nowSec: Math.floor(nowMs / 1000),
       txHash:
         sponsored?.sponsoredTxHash ??
-        sha256(`claim:${unit.unitId}:${claimId}`).toString("hex"),
-      finalized: true,
-      createdAt: new Date().toISOString(),
+        sha256(`claim:${parsed.data.unitId}:${nowMs}`).toString("hex"),
+      ledger: nowMs,
+      createdAt: new Date(nowMs).toISOString(),
     });
+
+    if (!result.ok) {
+      return c.json({ error: result.error }, result.status);
+    }
 
     return c.json(
       {
-        unitId: unit.unitId,
-        claimId,
-        outcome: "Pending",
+        unitId: result.unitId,
+        claimId: result.claimId,
+        outcome: result.outcome,
         ...(sponsored ? { sponsoredTxHash: sponsored.sponsoredTxHash } : {}),
       },
       201,
@@ -1164,70 +1123,38 @@ export function createV1Router(deps: ApiDependencies): Hono<{ Variables: AppVari
       return c.json({ error: "Invalid resolution payload", details: parsed.error.flatten() }, 400);
     }
 
-    const unit = await deps.repo.getUnit(parsed.data.unitId);
-    if (!unit) {
-      return c.json({ error: "UnitNotFound" }, 404);
-    }
-
-    const claim = await deps.repo.getClaim(unit.unitId, claimId);
-    if (!claim) {
-      return c.json({ error: "ClaimNotFound" }, 404);
-    }
-    if (claim.outcome !== "Pending") {
-      return c.json({ error: "ClaimAlreadyResolved" }, 409);
-    }
-    if (claim.serviceCenter !== caller) {
-      return c.json({ error: "ServiceCenterNotAuthorized" }, 403);
-    }
-
-    const stillAuthorized = await deps.repo.isServiceCenter(unit.brand, caller);
-    if (!stillAuthorized) {
-      return c.json({ error: "ServiceCenterNotAuthorized" }, 403);
-    }
-
     const sponsored = await sponsorOptionalClientTx(
       parsed.data.signedTxXdr,
       caller,
       getCallerIp(c),
     );
 
-    const resolvedAt = Math.floor(Date.now() / 1000);
-    await deps.repo.upsertClaim({
-      ...claim,
+    const nowMs = Date.now();
+    const resolvedAt = Math.floor(nowMs / 1000);
+    const result = await deps.repo.resolveClaimAtomically({
+      unitId: parsed.data.unitId,
+      claimId,
+      caller,
       outcome: parsed.data.outcome,
       reportHash: parsed.data.reportHash,
       resolvedAt,
-    });
-
-    if (parsed.data.outcome === "Replaced") {
-      await deps.repo.upsertUnit({ ...unit, status: "Retired" });
-    }
-
-    await deps.repo.appendEvent({
-      id: `resolve:${unit.unitId}:${claimId}`,
-      unitId: unit.unitId,
-      brand: unit.brand,
-      batchId: unit.batchId,
-      type: "claim_resolved",
-      data: {
-        claim_id: claimId,
-        outcome: parsed.data.outcome,
-        report_hash: parsed.data.reportHash,
-      },
-      ledger: Date.now(),
       txHash:
         sponsored?.sponsoredTxHash ??
-        sha256(`resolve:${unit.unitId}:${claimId}`).toString("hex"),
-      finalized: true,
-      createdAt: new Date().toISOString(),
+        sha256(`resolve:${parsed.data.unitId}:${claimId}`).toString("hex"),
+      ledger: nowMs,
+      createdAt: new Date(nowMs).toISOString(),
     });
 
+    if (!result.ok) {
+      return c.json({ error: result.error }, result.status);
+    }
+
     return c.json({
-      unitId: unit.unitId,
-      claimId,
-      outcome: parsed.data.outcome,
-      reportHash: parsed.data.reportHash,
-      resolvedAt,
+      unitId: result.unitId,
+      claimId: result.claimId,
+      outcome: result.outcome,
+      reportHash: result.reportHash,
+      resolvedAt: result.resolvedAt,
       ...(sponsored ? { sponsoredTxHash: sponsored.sponsoredTxHash } : {}),
     });
   });

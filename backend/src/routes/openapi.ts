@@ -561,6 +561,15 @@ const openapiSpec = {
           "stores AES-256-GCM encrypted secrets for printing, and returns the ready-to-sign " +
           "`commit_batch` contract call parameters.",
         security: [{ BearerAuth: [] }],
+        parameters: [
+          {
+            name: "async",
+            in: "query",
+            required: false,
+            schema: { type: "boolean" },
+            description: "Queue batch creation asynchronously (auto-enabled when unit count > 1000)",
+          },
+        ],
         requestBody: {
           required: true,
           content: {
@@ -600,10 +609,60 @@ const openapiSpec = {
               },
             },
           },
+          "202": {
+            description: "Batch job queued for asynchronous processing",
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    jobId:     { type: "string" },
+                    status:    { type: "string", enum: ["queued"] },
+                    statusUrl: { type: "string" },
+                  },
+                },
+              },
+            },
+          },
           "400": { description: "Invalid parameters" },
           "401": { description: "Unauthorized" },
           "403": { description: "BrandNotVerified" },
           "409": { description: "BatchExists" },
+        },
+      },
+    },
+
+    "/v1/brands/batches/jobs/{jobId}": {
+      get: {
+        tags: ["Batches"],
+        summary: "Get async batch creation job status",
+        security: [{ BearerAuth: [] }],
+        parameters: [
+          { name: "jobId", in: "path", required: true, schema: { type: "string" } },
+        ],
+        responses: {
+          "200": {
+            description: "Job status and result when completed",
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    jobId:     { type: "string" },
+                    status:    { type: "string", enum: ["queued", "processing", "completed", "failed"] },
+                    progress:  { type: "integer", minimum: 0, maximum: 100 },
+                    result:    { type: "object" },
+                    error:     { type: "string" },
+                    createdAt: { type: "string", format: "date-time" },
+                    updatedAt: { type: "string", format: "date-time" },
+                  },
+                },
+              },
+            },
+          },
+          "401": { description: "Unauthorized" },
+          "403": { description: "Forbidden" },
+          "404": { description: "BatchJobNotFound" },
         },
       },
     },
@@ -726,6 +785,34 @@ const openapiSpec = {
       },
     },
 
+    "/v1/owners/{owner}/units": {
+      get: {
+        tags: ["Units"],
+        summary: "List all units owned by an account",
+        security: [{ BearerAuth: [] }],
+        parameters: [
+          { name: "owner", in: "path", required: true, schema: { type: "string", minLength: 56 } },
+        ],
+        responses: {
+          "200": {
+            description: "Owned units",
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    units: { type: "array", items: { $ref: "#/components/schemas/Unit" } },
+                  },
+                },
+              },
+            },
+          },
+          "401": { description: "Unauthorized" },
+          "403": { description: "Forbidden" },
+        },
+      },
+    },
+
     "/v1/activate": {
       post: {
         tags: ["Units"],
@@ -803,7 +890,7 @@ const openapiSpec = {
           },
         },
         responses: {
-          "201": { description: "Transfer offer created" },
+          "200": { description: "Transfer offer created" },
           "401": { description: "Unauthorized" },
           "403": { description: "NotUnitOwner" },
           "404": { description: "UnitNotFound" },
@@ -844,6 +931,34 @@ const openapiSpec = {
     // ------------------------------------------------------------------
     // Claims
     // ------------------------------------------------------------------
+    "/v1/service-centers/{address}/claims": {
+      get: {
+        tags: ["Claims"],
+        summary: "List claims assigned to a service center",
+        security: [{ BearerAuth: [] }],
+        parameters: [
+          { name: "address", in: "path", required: true, schema: { type: "string", minLength: 56 } },
+        ],
+        responses: {
+          "200": {
+            description: "Claims for the service center",
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    claims: { type: "array", items: { $ref: "#/components/schemas/Claim" } },
+                  },
+                },
+              },
+            },
+          },
+          "401": { description: "Unauthorized" },
+          "403": { description: "Forbidden" },
+        },
+      },
+    },
+
     "/v1/claims": {
       post: {
         tags: ["Claims"],
@@ -890,7 +1005,7 @@ const openapiSpec = {
             "application/json": {
               schema: {
                 type: "object",
-                required: ["unitId", "outcome"],
+                required: ["unitId", "outcome", "reportHash"],
                 properties: {
                   unitId:      { type: "string", minLength: 64, maxLength: 64 },
                   outcome: {
@@ -924,7 +1039,18 @@ const openapiSpec = {
         security: [{ BearerAuth: [] }],
         requestBody: {
           required: true,
-          content: { "multipart/form-data": { schema: { type: "object", properties: { file: { type: "string", format: "binary" } } } } },
+          content: {
+            "application/json": {
+              schema: {
+                type: "object",
+                required: ["contentBase64", "mime"],
+                properties: {
+                  contentBase64: { type: "string", minLength: 1 },
+                  mime:          { type: "string", minLength: 3, maxLength: 128 },
+                },
+              },
+            },
+          },
         },
         responses: {
           "201": {
@@ -1012,9 +1138,11 @@ const openapiSpec = {
                 schema: {
                   type: "object",
                   properties: {
-                    extended: { type: "integer" },
-                    skipped:  { type: "integer" },
-                    errors:   { type: "integer" },
+                    batchesChecked: { type: "integer" },
+                    unitsChecked:   { type: "integer" },
+                    batchesBumped:  { type: "integer" },
+                    unitsBumped:    { type: "integer" },
+                    lastSweepAt:    { type: "string", format: "date-time" },
                   },
                 },
               },
@@ -1075,7 +1203,7 @@ function swaggerUiHtml(openapiJsonUrl: string): string {
   <script>
     window.onload = function () {
       SwaggerUIBundle({
-        url: "${openapiJsonUrl}",
+        url: ${JSON.stringify(openapiJsonUrl)},
         dom_id: "#swagger-ui",
         presets: [SwaggerUIBundle.presets.apis, SwaggerUIStandalonePreset],
         layout: "StandaloneLayout",
